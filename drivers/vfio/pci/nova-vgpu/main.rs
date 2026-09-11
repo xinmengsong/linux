@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+//! NVIDIA vGPU VFIO variant driver.
+//!
+//! Nova VFs own an instance between the first VFIO open and last close. Other
+//! matching devices use ordinary PCI passthrough.
+
+#![crate_name = "nova_vgpu"]
+
+use kernel::{
+    bindings,
+    device::{
+        Bound,
+        Core, //
+    },
+    io::{
+        resource::Flags,
+        ResourceSize, //
+    },
+    page::PAGE_SIZE,
+    pci,
+    prelude::*,
+    sync::{
+        CondVar,
+        Mutex,
+        MutexGuard, //
+    },
+    uaccess::{
+        UserSlice,
+        UserSliceWriter, //
+    },
+    vfio::{
+        self,
+        pci::{
+            GetRegionInfo,
+            Ioctl,
+            Mapping,
+            Mmap,
+            Open,
+            Position,
+            Read,
+            RegionInfo,
+            Write, //
+        }, //
+    }, //
+};
+use nova_core::{
+    NovaCoreVfApi,
+    NovaCoreVfApiHandle,
+    VgpuInstance, //
+};
+
+struct NovaVgpuOps;
+
+struct VgpuRegistration<'a> {
+    api: NovaCoreVfApiHandle<'a>,
+    gfid: u32,
+}
+
+#[derive(Default)]
+struct InstanceState {
+    active: bool,
+    resetting: bool,
+}
+
+#[pin_data]
+struct NovaVgpuRegData<'a> {
+    pdev: &'a pci::Device<Bound>,
+    vgpu: Option<VgpuRegistration<'a>>,
+    fb_bar: Option<pci::StandardBarIndex>,
+    #[pin]
+    state: Mutex<InstanceState>,
+    #[pin]
+    reset_done: CondVar,
+}
+
+impl NovaVgpuRegData<'_> {
+    fn lock_instance(&self) -> MutexGuard<'_, InstanceState> {
+        let mut state = self.state.lock();
+        while state.resetting {
+            self.reset_done.wait(&mut state);
+        }
+        state
+    }
+}
+
+struct NovaVgpuOpenData<'a, 'res> {
+    registration: &'a NovaVgpuRegData<'res>,
+    instance: Option<VgpuInstance<'res>>,
+    /// The size of the framebuffer BAR of the vGPU instance, see `bar_len()`.
+    fb_bar_len: Option<ResourceSize>,
+}
+
+impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
+    fn new(
+        dev: &vfio::pci::Device<NovaVgpuOps, Open>,
+        rd: &'a NovaVgpuRegData<'res>,
+    ) -> Result<Self> {
+        let mut state = rd.lock_instance();
+        let mut fb_bar_len = None;
+        let instance = match &rd.vgpu {
+            Some(vgpu) => {
+                // The firmware DBDF format has a 16-bit PCI segment field.
+                let segment = u16::try_from(rd.pdev.domain_nr()).map_err(|_| EOVERFLOW)?;
+                let dbdf = (u32::from(segment) << 16) | u32::from(rd.pdev.dev_id().into_raw());
+                let vm_pid = kernel::current!().tgid().try_into()?;
+                let instance = vgpu.api.open(vgpu.gfid, dbdf, vm_pid)?;
+                let info = instance.type_info();
+                // The guest sees the device ID and subsystem ID of the vGPU type, which need not
+                // match those of the host VF. The subsystem ID is replaced in read().
+                dev.set_device_id(info.pci_dev_id as u16);
+                // Check the vGPU framebuffer BAR size here because the VFIO PCI core only caps it.
+                if let Some(fb_bar) = rd.fb_bar {
+                    let physical = rd.pdev.resource_len(fb_bar.into_u32())?;
+                    let size = info.bar1_length.checked_mul(1 << 20).ok_or(EOVERFLOW)?;
+                    if size != 0 && (!size.is_power_of_two() || size < PAGE_SIZE as u64) {
+                        return Err(EINVAL);
+                    }
+                    fb_bar_len = Some(ResourceSize::from_raw(size.min(physical)));
+                }
+                state.active = true;
+                Some(instance)
+            }
+            None => None,
+        };
+        Ok(Self {
+            registration: rd,
+            instance,
+            fb_bar_len,
+        })
+    }
+}
+
+/// Overrides fields of a completed region read in the user buffer.
+///
+/// The fields must not overlap and have to be passed in ascending offset order, as the buffer
+/// is only walked forward.
+struct ReadOverride {
+    writer: UserSliceWriter,
+    /// Region offset of the writer's current position.
+    offset: u64,
+}
+
+impl ReadOverride {
+    /// `writer` starts at region offset `offset`, where a read returned `count` bytes.
+    fn new(mut writer: UserSliceWriter, offset: u64, count: usize) -> Self {
+        writer.truncate(count);
+        Self { writer, offset }
+    }
+
+    /// Replaces the bytes of the read that overlap `data`, located at `data_offset` in the
+    /// region.
+    fn apply(&mut self, data_offset: u64, data: &[u8]) -> Result {
+        let read_end = self
+            .offset
+            .checked_add(self.writer.len() as u64)
+            .ok_or(EOVERFLOW)?;
+        let data_end = data_offset
+            .checked_add(data.len() as u64)
+            .ok_or(EOVERFLOW)?;
+        let start = self.offset.max(data_offset);
+        let end = read_end.min(data_end);
+        if start >= end {
+            return Ok(());
+        }
+
+        // These differences are bounded by the writer's length and `data.len()`.
+        self.writer.skip((start - self.offset) as usize)?;
+        self.writer
+            .write_slice(&data[(start - data_offset) as usize..(end - data_offset) as usize])?;
+        self.offset = end;
+        Ok(())
+    }
+}
+
+impl Drop for NovaVgpuOpenData<'_, '_> {
+    fn drop(&mut self) {
+        let mut state = self.registration.lock_instance();
+        state.active = false;
+        drop(self.instance.take());
+    }
+}
+
+impl vfio::Operations for NovaVgpuOps {
+    type RegistrationData<'res> = NovaVgpuRegData<'res>;
+    type OpenData<'reg, 'res: 'reg> = NovaVgpuOpenData<'reg, 'res>;
+}
+
+#[vtable]
+impl vfio::pci::Operations for NovaVgpuOps {
+    const NAME: &'static CStr = c"nova-vgpu-vfio-pci";
+
+    fn open_device<'a, 'res: 'a>(
+        dev: &vfio::pci::Device<Self, Open>,
+        rd: &'a NovaVgpuRegData<'res>,
+    ) -> impl PinInit<Self::OpenData<'a, 'res>, Error> + 'a {
+        NovaVgpuOpenData::new(dev, rd)
+    }
+
+    fn ioctl<'res>(
+        dev: &vfio::pci::Device<Self, Ioctl>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        cmd: u32,
+        arg: usize,
+    ) -> Result<isize> {
+        dev.core_ioctl(cmd, arg)
+    }
+
+    fn read<'res>(
+        dev: &vfio::pci::Device<Self, Read>,
+        _rd: &NovaVgpuRegData<'res>,
+        open_data: Pin<&Self::OpenData<'_, 'res>>,
+        buf: UserSlice,
+        position: &mut Position<'_>,
+    ) -> Result<isize> {
+        let writer = buf.writer();
+        if let Some(instance) = &open_data.instance {
+            if position.region_index() == vfio::pci::CONFIG_REGION_INDEX {
+                let offset = position.region_offset();
+                return position.with_temporary(|next| {
+                    let count = dev.core_read(&writer, next)?;
+                    let mut overrides = ReadOverride::new(writer, offset, count.try_into()?);
+                    // A VF has no device ID of its own, so the core keeps it in vconfig, where
+                    // it is set once at open. The core reads the subsystem ID from the hardware,
+                    // as a firmware update can change it there, so replace it on every read.
+                    overrides.apply(
+                        u64::from(bindings::PCI_SUBSYSTEM_ID),
+                        &(instance.type_info().pci_subsys_id as u16).to_le_bytes(),
+                    )?;
+                    Ok(count)
+                });
+            }
+        }
+        dev.core_read(&writer, position)
+    }
+
+    fn write<'res>(
+        dev: &vfio::pci::Device<Self, Write>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        buf: UserSlice,
+        position: &mut Position<'_>,
+    ) -> Result<isize> {
+        dev.core_write(&buf.reader(), position)
+    }
+
+    fn mmap<'res>(
+        dev: &vfio::pci::Device<Self, Mmap>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        mapping: &mut Mapping<'_>,
+    ) -> Result {
+        dev.core_mmap(mapping)
+    }
+
+    fn get_region_info<'res>(
+        dev: &vfio::pci::Device<Self, GetRegionInfo>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        info: &mut RegionInfo,
+        caps: &mut vfio::InfoCap,
+    ) -> Result {
+        dev.core_get_region_info(info, caps)
+    }
+
+    // Keeps dma-buf export available. The VFIO PCI core applies the size of the BAR.
+    fn dmabuf_len<'res>(
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _region_index: u32,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn bar_len<'res>(
+        rd: &NovaVgpuRegData<'res>,
+        open_data: Pin<&Self::OpenData<'_, 'res>>,
+        bar: pci::StandardBarIndex,
+    ) -> Option<ResourceSize> {
+        if rd.fb_bar == Some(bar) {
+            open_data.fb_bar_len
+        } else {
+            None
+        }
+    }
+
+    fn reset_prepare(rd: &NovaVgpuRegData<'_>) {
+        // PCI holds the device lock, and VFIO may hold its memory lock. Open and
+        // close release this mutex before entering the VFIO core.
+        let mut state = rd.state.lock();
+        state.resetting = true;
+        // A VF FLR is reported to the GSP firmware, but does not release all
+        // guest resources or scrub the framebuffer. That work can exceed the
+        // FLR time budget and delay other vGPUs if done in the FLR handler.
+        // Request it first through nova-core, which owns the PF's firmware
+        // interface, to quiesce the vGPU before its VF is reset.
+        //
+        // While the VF is bound to this driver, PCI's prepare callback also
+        // covers host sysfs function resets, in addition to VFIO ioctl and
+        // config-space resets.
+        // An error is logged but cannot veto the PCI reset attempt.
+        if state.active {
+            if let Some(vgpu) = &rd.vgpu {
+                if let Err(error) = vgpu.api.reset(vgpu.gfid) {
+                    dev_err!(rd.pdev, "vGPU reset failed: {:?}\n", error);
+                }
+            }
+        }
+    }
+
+    fn reset_done(rd: &NovaVgpuRegData<'_>) -> Result {
+        let mut state = rd.state.lock();
+        state.resetting = false;
+        rd.reset_done.notify_all();
+        Ok(())
+    }
+}
+
+struct NovaVgpuDriver;
+
+kernel::pci_device_table!(
+    PCI_TABLE,
+    <NovaVgpuDriver as pci::Driver>::IdInfo,
+    [
+        (
+            pci::DeviceId::from_id_vfio_override(pci::Vendor::NVIDIA, 0x2bb3),
+            (),
+        ),
+        (
+            pci::DeviceId::from_id_vfio_override(pci::Vendor::NVIDIA, 0x2bb5),
+            (),
+        ),
+    ]
+);
+
+#[pin_data]
+struct NovaVgpuData<'bound> {
+    #[pin]
+    reg: vfio::pci::Registration<'bound, NovaVgpuOps>,
+}
+
+#[vtable]
+impl pci::Driver for NovaVgpuDriver {
+    type IdInfo = ();
+    type Data<'bound> = NovaVgpuData<'bound>;
+    const ID_TABLE: pci::IdTable<Self::IdInfo> = &PCI_TABLE;
+    // Userspace binds a VF to this driver through driver_override.
+    const SUPPORT_DRIVER_OVERRIDE: bool = true;
+    // SAFETY: VFIO hands the DMA ownership of the device to userspace. This driver never uses
+    // the kernel DMA API for its devices, directly or through helpers.
+    const DRIVER_MANAGED_DMA: Option<pci::DriverManagedDma<Self>> =
+        Some(unsafe { pci::DriverManagedDma::new() });
+
+    fn probe<'bound>(
+        pdev: &'bound pci::Device<Core<'_>>,
+        _info: Option<&'bound Self::IdInfo>,
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        try_pin_init!(NovaVgpuData {
+            reg <- {
+                let vgpu = match NovaCoreVfApi::handle(pdev) {
+                    Ok(api) => Some(VgpuRegistration {
+                        api,
+                        gfid: u32::from(pdev.vf_id()?) + 1,
+                    }),
+                    Err(_) => None,
+                };
+                let fb_bar = if vgpu.is_none() {
+                    None
+                } else if pdev.resource_flags(0)?.contains(Flags::IORESOURCE_MEM_64) {
+                    Some(pci::StandardBarIndex::new(2)?)
+                } else {
+                    Some(pci::StandardBarIndex::new(1)?)
+                };
+                // SAFETY: The registration is pinned in `NovaVgpuData`, this driver's bus device
+                // private data, and dropped under the device lock on probe failure or unbind.
+                unsafe {
+                    vfio::pci::Registration::new(
+                        pdev,
+                        try_pin_init!(NovaVgpuRegData {
+                            pdev,
+                            vgpu,
+                            fb_bar,
+                            state <- kernel::new_mutex!(InstanceState::default()),
+                            reset_done <- kernel::new_condvar!(),
+                        }),
+                    )
+                }
+            },
+        })
+    }
+
+    fn reset_prepare<'bound>(_pdev: &pci::Device<Core<'_>>, data: Pin<&Self::Data<'bound>>) {
+        data.reg.reset_prepare();
+    }
+
+    fn reset_done<'bound>(pdev: &pci::Device<Core<'_>>, data: Pin<&Self::Data<'bound>>) {
+        if let Err(error) = data.reg.reset_done() {
+            dev_err!(pdev, "VFIO device reset failed: {:?}\n", error);
+        }
+    }
+
+    fn error_detected<'bound>(
+        _pdev: &pci::Device<Core<'_>>,
+        data: Pin<&Self::Data<'bound>>,
+        _state: pci::ChannelState,
+    ) -> pci::ErsResult {
+        data.reg.error_detected()
+    }
+}
+
+kernel::module_pci_driver! {
+    type: NovaVgpuDriver,
+    name: "nova-vgpu-vfio-pci",
+    authors: [
+        "Danilo Krummrich <dakr@kernel.org>",
+        "Zhi Wang <zhiw@nvidia.com>",
+        "Simon Song <xinmengs@nvidia.com>",
+    ],
+    description: "NVIDIA vGPU VFIO variant driver",
+    license: "GPL v2",
+}
