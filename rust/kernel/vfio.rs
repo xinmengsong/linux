@@ -38,6 +38,9 @@ pub mod pci;
 /// Reset the VFIO device.
 pub const DEVICE_RESET: u32 = bindings::VFIO_DEVICE_RESET;
 
+/// Write a value to a device region whenever an eventfd is signaled.
+pub const DEVICE_IOEVENTFD: u32 = bindings::VFIO_DEVICE_IOEVENTFD;
+
 /// The context in which a VFIO device reference is valid.
 ///
 /// Callback views can only be borrowed from the corresponding VFIO trampoline.
