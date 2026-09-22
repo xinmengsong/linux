@@ -150,6 +150,8 @@ pub mod types;
 pub mod uaccess;
 #[cfg(CONFIG_USB = "y")]
 pub mod usb;
+#[cfg(CONFIG_VFIO = "y")]
+pub mod vfio;
 pub mod workqueue;
 pub mod xarray;
 
