@@ -5,10 +5,16 @@ mod ga102;
 mod gh100;
 mod tu102;
 
-use kernel::prelude::*;
+use kernel::{
+    device,
+    prelude::*, //
+};
 
 use crate::{
-    firmware::gsp::GspFirmware,
+    firmware::{
+        gen_bootloader::GenericBootloader,
+        gsp::GspFirmware, //
+    },
     gpu::{
         Architecture,
         Chipset, //
@@ -42,17 +48,19 @@ pub(super) trait GspHal: Send {
         gsp_fw: &GspFirmware<'gpu>,
     ) -> Result<Option<super::UnloadBundle<'gpu>>>;
 
-    /// Performs HAL-specific post-GSP boot tasks.
+    /// Loads the generic falcon bootloader for the chipsets whose GSP boots through it.
     ///
-    /// This method is called by the GSP boot code after the GSP is confirmed to be running, and
-    /// after the initialization commands have been pushed onto its queue.
-    fn post_boot(
+    /// On every other chipset this returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Errors from loading the bootloader image are propagated as-is.
+    fn generic_bootloader(
         &self,
-        _gsp: &Gsp<'_>,
-        _ctx: &mut GspBootContext<'_, '_>,
-        _gsp_fw: &GspFirmware<'_>,
-    ) -> Result {
-        Ok(())
+        _dev: &device::Device<device::Bound>,
+        _chipset: Chipset,
+    ) -> Result<Option<GenericBootloader>> {
+        Ok(None)
     }
 }
 
