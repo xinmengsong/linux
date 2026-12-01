@@ -137,14 +137,6 @@ pub trait Operations: super::Operations {
         _mapping: &mut Mapping<'_>,
     ) -> Result;
 
-    /// Prepare for PCI reset, including resets initiated during enable or close.
-    fn reset_prepare(_reg_data: &Self::RegistrationData<'_>) {}
-
-    /// Finish PCI reset.
-    fn reset_done(_reg_data: &Self::RegistrationData<'_>) -> Result {
-        Ok(())
-    }
-
     /// Fill in region info capabilities.
     ///
     /// The default `vfio_pci_ioctl_get_region_info()` is available via
@@ -722,7 +714,8 @@ macro_rules! build_ops {
 /// on construction and unregistered when the `Registration` is dropped.
 pub struct Registration<'a, T: Operations> {
     dev: ARef<Device<T>>,
-    reg_data: Pin<KBox<T::RegistrationData<'a>>>,
+    // Owned so that the data outlives the device's callbacks.
+    _reg_data: Pin<KBox<T::RegistrationData<'a>>>,
 }
 
 impl<T: Operations> Device<T> {
@@ -817,18 +810,8 @@ impl<'a, T: Operations> Registration<'a, T> {
 
         Ok(Self {
             dev: dev.into(),
-            reg_data,
+            _reg_data: reg_data,
         })
-    }
-
-    /// Prepare the variant driver's state for a PCI reset.
-    pub fn reset_prepare(&self) {
-        T::reset_prepare(&self.reg_data);
-    }
-
-    /// Complete the variant driver's state update after a PCI reset.
-    pub fn reset_done(&self) -> Result {
-        T::reset_done(&self.reg_data)
     }
 
     /// Signal the VFIO error interrupt and return the PCI recovery result.
