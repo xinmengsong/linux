@@ -23,6 +23,7 @@ pub use super::{
     Normal,
     Open,
     Read,
+    Reset,
     Write, //
 };
 
@@ -169,6 +170,24 @@ pub trait Operations: super::Operations {
         _open_data: Pin<&Self::OpenData<'_, 'reg>>,
         _region_index: u32,
     ) -> Result<Option<u64>>;
+
+    /// Resets the function for the user of the open device.
+    ///
+    /// The PCI core calls this in place of its own function reset when user space issues
+    /// `VFIO_DEVICE_RESET` and when the guest starts a function-level reset through the
+    /// configuration space. It holds the device's memory lock, so the device's memory cannot
+    /// be accessed during the call.
+    ///
+    /// The PCI reset itself is available via [`Device::core_reset()`]. A device without this
+    /// callback gets only that reset.
+    ///
+    /// [`Device::core_reset()`]: Device#method.core_reset
+    #[optional]
+    fn reset<'reg>(
+        _dev: &Device<Self, Reset>,
+        _reg_data: &Self::RegistrationData<'reg>,
+        _open_data: Pin<&Self::OpenData<'_, 'reg>>,
+    ) -> Result;
 }
 
 /// A VFIO PCI file position, encoding a region index and an offset within that region.
@@ -319,6 +338,15 @@ impl<T: Operations> Device<T, Ioctl> {
         } else {
             Ok(ret)
         }
+    }
+}
+
+impl<T: Operations> Device<T, Reset> {
+    /// Resets the PCI function, as the PCI core does without a [`Operations::reset()`] callback.
+    pub fn core_reset(&self) -> Result {
+        // SAFETY: The Reset context keeps this device open on the callback thread, so `pdev`
+        // is the live PCI device this driver is bound to.
+        to_result(unsafe { bindings::pci_try_reset_function((*self.as_raw()).pdev) })
     }
 }
 
@@ -544,6 +572,23 @@ unsafe extern "C" fn mmap_cb<T: Operations>(
 
 /// # Safety
 ///
+/// `vdev` must belong to a registered, open `Device<T>`, and the caller must be the PCI core
+/// resetting the function for the user of that device. Registration and open data must remain
+/// alive until return.
+unsafe extern "C" fn reset_function_cb<T: Operations>(
+    vdev: *mut bindings::vfio_pci_core_device,
+) -> c_int {
+    // SAFETY: `vdev` begins with the `vfio_device` of a live `Device<T>`; the PCI core provides
+    // the reset context.
+    let dev = unsafe { Device::<T, Reset>::from_raw_vfio(vdev.cast()) };
+    from_result(|| {
+        dev.callback_data_with(|rd, od| T::reset(dev, rd, od))
+            .map(|()| 0)
+    })
+}
+
+/// # Safety
+///
 /// `vdev` must belong to a registered, open `Device<T>` in VFIO's ioctl context, and the other
 /// pointers must be those `vfio_pci_core_feature_dma_buf()` passes to this callback.
 /// Registration and open data must remain alive until return.
@@ -692,7 +737,11 @@ impl<T: Operations> Device<T> {
         },
         #[cfg(not(CONFIG_VFIO_PCI_DMABUF))]
         get_dmabuf_phys: None,
-        reset_function: None,
+        reset_function: if T::HAS_RESET {
+            Some(reset_function_cb::<T>)
+        } else {
+            None
+        },
     };
 }
 

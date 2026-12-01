@@ -71,6 +71,9 @@ pub struct Mmap;
 /// The device is borrowed for a VFIO region-info callback on the current thread.
 pub struct GetRegionInfo;
 
+/// The device is borrowed for a function reset requested by its user, on the current thread.
+pub struct Reset;
+
 mod private {
     pub trait Sealed {}
 
@@ -81,6 +84,7 @@ mod private {
     impl Sealed for super::Ioctl {}
     impl Sealed for super::Read {}
     impl Sealed for super::GetRegionInfo {}
+    impl Sealed for super::Reset {}
 }
 
 impl DeviceContext for Normal {}
@@ -90,12 +94,14 @@ impl DeviceContext for Mmap {}
 impl DeviceContext for Ioctl {}
 impl DeviceContext for Read {}
 impl DeviceContext for GetRegionInfo {}
+impl DeviceContext for Reset {}
 
 impl IoContext for Write {}
 impl IoContext for Mmap {}
 impl IoContext for Ioctl {}
 impl IoContext for Read {}
 impl IoContext for GetRegionInfo {}
+impl IoContext for Reset {}
 
 /// The data the driver of a [`Device`] shares with its callbacks.
 ///
