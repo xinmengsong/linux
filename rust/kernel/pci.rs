@@ -733,6 +733,28 @@ impl Device {
         unsafe { (*self.as_raw()).subsystem_device }
     }
 
+    /// Returns the offset of the PCI Express capability in the configuration space.
+    ///
+    /// Returns `None` if the device has no PCI Express capability.
+    #[inline]
+    pub fn pcie_cap(&self) -> Option<u8> {
+        // SAFETY: By its type invariant `self.as_raw` is always a valid pointer to a
+        // `struct pci_dev`.
+        let offset = unsafe { (*self.as_raw()).pcie_cap };
+        (offset != 0).then_some(offset)
+    }
+
+    /// Returns the PCI Express Device Capabilities register.
+    ///
+    /// The PCI core reads the register once, when it finds the device. The value is zero if
+    /// the device has no PCI Express capability.
+    #[inline]
+    pub fn pcie_devcap(&self) -> u32 {
+        // SAFETY: By its type invariant `self.as_raw` is always a valid pointer to a
+        // `struct pci_dev`.
+        unsafe { (*self.as_raw()).devcap }
+    }
+
     /// Returns the start of the given PCI BAR resource.
     pub fn resource_start(&self, bar: u32) -> Result<bindings::resource_size_t> {
         if !Bar::index_is_valid(bar) {
