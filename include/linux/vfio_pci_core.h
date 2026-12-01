@@ -66,6 +66,13 @@ struct vfio_pci_device_ops {
 			       struct phys_vec *phys_vec,
 			       struct vfio_region_dma_range *dma_ranges,
 			       size_t nr_ranges);
+	/*
+	 * Optional. Resets the function when the user of the open device asks
+	 * for it, with VFIO_DEVICE_RESET or by starting a function-level reset
+	 * in the virtual config space. Called in place of
+	 * pci_try_reset_function(), with memory_lock held for writing.
+	 */
+	int (*reset_function)(struct vfio_pci_core_device *vdev);
 };
 
 #if IS_ENABLED(CONFIG_VFIO_PCI_DMABUF)

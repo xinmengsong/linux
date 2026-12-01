@@ -692,6 +692,7 @@ impl<T: Operations> Device<T> {
         },
         #[cfg(not(CONFIG_VFIO_PCI_DMABUF))]
         get_dmabuf_phys: None,
+        reset_function: None,
     };
 }
 
