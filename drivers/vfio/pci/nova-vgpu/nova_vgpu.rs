@@ -15,11 +15,7 @@ use kernel::{
     io::resource::Flags,
     pci,
     prelude::*,
-    sync::{
-        CondVar,
-        Mutex,
-        MutexGuard, //
-    },
+    sync::Mutex,
     vfio::{
         self,
         pci::{
@@ -30,6 +26,7 @@ use kernel::{
             Open,
             Position,
             Read,
+            Reset,
             Write, //
         }, //
     }, //
@@ -49,9 +46,6 @@ struct VgpuRegistration<'a> {
 
 #[derive(Default)]
 struct InstanceState {
-    active: bool,
-    resetting: bool,
-    reset_error: Option<Error>,
     fb_bar_reg: u64,
 }
 
@@ -62,18 +56,6 @@ struct NovaVgpuRegData<'a> {
     fb_bar: Option<u32>,
     #[pin]
     state: Mutex<InstanceState>,
-    #[pin]
-    reset_done: CondVar,
-}
-
-impl NovaVgpuRegData<'_> {
-    fn lock_instance(&self) -> MutexGuard<'_, InstanceState> {
-        let mut state = self.state.lock();
-        while state.resetting {
-            self.reset_done.wait(&mut state);
-        }
-        state
-    }
 }
 
 struct NovaVgpuOpenData<'a, 'reg> {
@@ -86,7 +68,6 @@ impl<'a, 'reg> NovaVgpuOpenData<'a, 'reg> {
         dev: &vfio::pci::Device<NovaVgpuOps, Open>,
         rd: &'a NovaVgpuRegData<'reg>,
     ) -> Result<Self> {
-        let mut state = rd.lock_instance();
         let instance = match &rd.vgpu {
             Some(vgpu) => {
                 // The firmware DBDF format has a 16-bit PCI segment field.
@@ -96,9 +77,7 @@ impl<'a, 'reg> NovaVgpuOpenData<'a, 'reg> {
                 let instance = vgpu.api.open(vgpu.gfid, dbdf, vm_pid)?;
                 let info = instance.type_info();
                 dev.set_device_id(info.pci_dev_id as u16);
-                state.active = true;
-                state.reset_error = None;
-                state.fb_bar_reg = 0;
+                rd.state.lock().fb_bar_reg = 0;
                 Some(instance)
             }
             None => None,
@@ -125,6 +104,14 @@ impl<'a, 'reg> NovaVgpuOpenData<'a, 'reg> {
         Ok(Some(size.min(physical)))
     }
 
+    /// Resets the vGPU, if this open created one.
+    fn reset_vgpu(&self) -> Result {
+        match (&self.instance, &self.registration.vgpu) {
+            (Some(_), Some(vgpu)) => vgpu.api.reset(vgpu.gfid),
+            _ => Ok(()),
+        }
+    }
+
     fn limit_bar1(&self, buf: &mut vfio::UserBuf, position: &Position<'_>) -> Result {
         if buf.is_empty() || Some(position.region_index()) != self.registration.fb_bar {
             return Ok(());
@@ -139,14 +126,6 @@ impl<'a, 'reg> NovaVgpuOpenData<'a, 'reg> {
             }
         }
         Ok(())
-    }
-}
-
-impl Drop for NovaVgpuOpenData<'_, '_> {
-    fn drop(&mut self) {
-        let mut state = self.registration.lock_instance();
-        state.active = false;
-        drop(self.instance.take());
     }
 }
 
@@ -168,18 +147,12 @@ impl vfio::pci::Operations for NovaVgpuOps {
 
     fn ioctl<'reg>(
         dev: &vfio::pci::Device<Self, Ioctl>,
-        rd: &NovaVgpuRegData<'reg>,
+        _rd: &NovaVgpuRegData<'reg>,
         _open_data: Pin<&Self::OpenData<'_, 'reg>>,
         cmd: u32,
         arg: usize,
     ) -> Result<isize> {
-        let result = dev.core_ioctl(cmd, arg)?;
-        if cmd == vfio::DEVICE_RESET {
-            if let Some(error) = rd.state.lock().reset_error {
-                return Err(error);
-            }
-        }
-        Ok(result)
+        dev.core_ioctl(cmd, arg)
     }
 
     fn read<'reg>(
@@ -291,26 +264,15 @@ impl vfio::pci::Operations for NovaVgpuOps {
         Ok(None)
     }
 
-    fn reset_prepare(rd: &NovaVgpuRegData<'_>) {
-        // PCI holds the device lock, and VFIO may hold its memory lock. Open and
-        // close release this mutex before entering the VFIO core.
-        let mut state = rd.state.lock();
-        state.resetting = true;
-        state.reset_error = None;
-    }
-
-    fn reset_done(rd: &NovaVgpuRegData<'_>) -> Result {
-        let mut state = rd.state.lock();
-        // A VF FLR leaves the vGPU plugin's software state intact.
-        if state.active {
-            if let Some(vgpu) = &rd.vgpu {
-                state.reset_error = vgpu.api.reset(vgpu.gfid).err();
-            }
-        }
-        let error = state.reset_error;
-        state.resetting = false;
-        rd.reset_done.notify_all();
-        error.map_or(Ok(()), Err)
+    fn reset<'reg>(
+        dev: &vfio::pci::Device<Self, Reset>,
+        _rd: &NovaVgpuRegData<'reg>,
+        open_data: Pin<&Self::OpenData<'_, 'reg>>,
+    ) -> Result {
+        // A VF FLR leaves the vGPU plugin's state and the framebuffer contents intact, so
+        // reset the vGPU before the function.
+        open_data.reset_vgpu()?;
+        dev.core_reset()
     }
 }
 
@@ -378,22 +340,11 @@ impl pci::Driver for NovaVgpuDriver {
                             vgpu,
                             fb_bar,
                             state <- kernel::new_mutex!(InstanceState::default()),
-                            reset_done <- kernel::new_condvar!(),
                         }),
                     )?
                 }
             },
         })
-    }
-
-    fn reset_prepare<'bound>(_pdev: &pci::Device<Core<'_>>, data: Pin<&Self::Data<'bound>>) {
-        data.reg.reset_prepare();
-    }
-
-    fn reset_done<'bound>(pdev: &pci::Device<Core<'_>>, data: Pin<&Self::Data<'bound>>) {
-        if let Err(error) = data.reg.reset_done() {
-            dev_err!(pdev, "VFIO device reset failed: {:?}\n", error);
-        }
     }
 
     fn error_detected<'bound>(
