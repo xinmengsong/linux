@@ -2249,9 +2249,8 @@ static void vfio_pci_vga_uninit(struct vfio_pci_core_device *vdev)
  *
  * Return: 0, -EINVAL for an invalid or overlapping range, or -ENOMEM.
  */
-static int vfio_pci_core_add_excluded_range(struct vfio_pci_core_device *vdev,
-					    int bar, u64 start, u64 size,
-					    u32 flags)
+int vfio_pci_core_add_excluded_range(struct vfio_pci_core_device *vdev,
+				     int bar, u64 start, u64 size, u32 flags)
 {
 	const u32 valid = VFIO_PCI_EXCLUDE_MMAP | VFIO_PCI_EXCLUDE_READ |
 			  VFIO_PCI_EXCLUDE_WRITE;
@@ -2292,6 +2291,7 @@ static int vfio_pci_core_add_excluded_range(struct vfio_pci_core_device *vdev,
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(vfio_pci_core_add_excluded_range);
 
 static void vfio_pci_free_excluded_ranges(struct vfio_pci_core_device *vdev)
 {
