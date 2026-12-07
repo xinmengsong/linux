@@ -383,6 +383,36 @@ impl<T: Operations> Device<T, Open> {
     }
 }
 
+/// Excludes a BAR range from `mmap()` and dma-buf export.
+pub const EXCLUDE_MMAP: u32 = 1 << 0;
+/// Excludes a BAR range from reads: they return `0xff` bytes.
+pub const EXCLUDE_READ: u32 = 1 << 1;
+/// Excludes a BAR range from writes and ioeventfds: writes are dropped.
+pub const EXCLUDE_WRITE: u32 = 1 << 2;
+
+impl<T: Operations> Device<T, Open> {
+    /// Excludes `size` bytes at offset `start` of BAR `bar` from the accesses in `flags`.
+    ///
+    /// The range stays until the device is released: the VFIO PCI core has no way to remove
+    /// it.
+    ///
+    /// Delegates to `vfio_pci_core_add_excluded_range()`.
+    #[inline]
+    pub fn exclude_range(&self, bar: u32, start: u64, size: u64, flags: u32) -> Result {
+        // SAFETY: The exclusive first-open callback runs after `vfio_pci_core_enable()` and
+        // before `vfio_pci_core_finish_enable()`, so nothing reads the excluded ranges yet.
+        to_result(unsafe {
+            bindings::vfio_pci_core_add_excluded_range(
+                self.as_raw(),
+                bar as c_int,
+                start,
+                size,
+                flags,
+            )
+        })
+    }
+}
+
 impl<T: Operations> Device<T, Ioctl> {
     /// Delegate to `vfio_pci_core_ioctl()`.
     pub fn core_ioctl(&self, cmd: u32, arg: usize) -> Result<isize> {
