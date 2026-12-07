@@ -391,10 +391,8 @@ pub const EXCLUDE_READ: u32 = 1 << 1;
 pub const EXCLUDE_WRITE: u32 = 1 << 2;
 
 impl<T: Operations> Device<T, Open> {
-    /// Excludes `size` bytes at offset `start` of BAR `bar` from the accesses in `flags`.
-    ///
-    /// The range stays until the device is released: the VFIO PCI core has no way to remove
-    /// it.
+    /// Excludes `size` bytes at offset `start` of BAR `bar` from the accesses in `flags`,
+    /// until the device is closed.
     ///
     /// Delegates to `vfio_pci_core_add_excluded_range()`.
     #[inline]

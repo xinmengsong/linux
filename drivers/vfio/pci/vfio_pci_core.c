@@ -667,6 +667,22 @@ out_power:
 }
 EXPORT_SYMBOL_GPL(vfio_pci_core_enable);
 
+/* Free the excluded ranges that a variant driver added in its open_device() */
+static void vfio_pci_free_open_excluded_ranges(struct vfio_pci_core_device *vdev)
+{
+	struct vfio_pci_excluded_range *x, *tmp;
+
+	for (int bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
+		list_for_each_entry_safe(x, tmp, &vdev->excluded_ranges[bar],
+					 entry) {
+			if (!x->until_close)
+				continue;
+			list_del(&x->entry);
+			kfree(x);
+		}
+	}
+}
+
 void vfio_pci_core_disable(struct vfio_pci_core_device *vdev)
 {
 	struct pci_dev *bridge;
@@ -677,6 +693,9 @@ void vfio_pci_core_disable(struct vfio_pci_core_device *vdev)
 
 	/* For needs_reset */
 	lockdep_assert_held(&vdev->vdev.dev_set->lock);
+
+	/* No reader of the ranges runs in a failed first open or the last close */
+	vfio_pci_free_open_excluded_ranges(vdev);
 
 	/*
 	 * This function can be invoked while the power state is non-D0.
@@ -2247,6 +2266,12 @@ static void vfio_pci_vga_uninit(struct vfio_pci_core_device *vdev)
  *
  * Ranges on one BAR do not overlap and lie inside the BAR.
  *
+ * Call this from the .init callback, for a range that lasts as long as the
+ * device, or from the .open_device callback between vfio_pci_core_enable()
+ * and vfio_pci_core_finish_enable(), for a range that lasts until the device
+ * is closed. Readers of the ranges take no lock: none can run at either
+ * point.
+ *
  * Return: 0, -EINVAL for an invalid or overlapping range, or -ENOMEM.
  */
 int vfio_pci_core_add_excluded_range(struct vfio_pci_core_device *vdev,
@@ -2287,6 +2312,7 @@ int vfio_pci_core_add_excluded_range(struct vfio_pci_core_device *vdev,
 
 	x->range = r;
 	x->flags = flags;
+	x->until_close = vdev->vdev.open_count;
 	list_add_tail(&x->entry, &pos->entry);
 
 	return 0;

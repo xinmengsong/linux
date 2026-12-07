@@ -49,6 +49,8 @@ struct vfio_pci_excluded_range {
 	struct list_head	entry;
 	struct range		range;
 	u32			flags;
+	/* Added while the device is open, freed when it is closed */
+	bool			until_close;
 };
 
 bool vfio_pci_bar_range_excluded(struct vfio_pci_core_device *vdev, int bar,
