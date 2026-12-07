@@ -12,7 +12,10 @@ use kernel::{
         Bound,
         Core, //
     },
-    io::resource::Flags,
+    io::{
+        resource::Flags,
+        Io, //
+    },
     pci,
     prelude::*,
     sync::{
@@ -80,9 +83,88 @@ impl NovaVgpuRegData<'_> {
     }
 }
 
+/// A vendor-specific PCI capability that tells the guest driver the size of the vGPU's BAR1.
+///
+/// The guest is shown the framebuffer BAR of the VF, which is larger than the BAR1 of the
+/// vGPU. The part beyond the vGPU's is excluded from every access, but the guest has no way
+/// to see that from the BAR. A guest driver that knows this capability can limit itself.
+///
+/// Layout, 12 bytes: capability ID `PCI_CAP_ID_VNDR`, next pointer, length, the signature
+/// `"VB"`, a version, two reserved bytes, and the size of the vGPU's BAR1 in MiB as a
+/// little-endian `u32`.
+///
+/// Only reads are overridden: a write to these bytes goes to the device, as before.
+struct Bar1SizeCap {
+    /// Config space offset of the next pointer of the device's last capability.
+    link: u8,
+    data: [u8; Self::LEN],
+}
+
+impl Bar1SizeCap {
+    /// Config space offset of the capability: the end of the standard config space.
+    const POS: u8 = 0xf4;
+    const LEN: usize = 12;
+    /// The most capabilities that fit in the standard config space.
+    const MAX_CAPS: usize = 48;
+
+    /// Returns the capability for a BAR1 of `bar1_mib` MiB, or `None` if it is not known
+    /// that the config space of `pdev` has room for it.
+    fn new(pdev: &pci::Device<Bound>, bar1_mib: u64) -> Result<Option<Self>> {
+        let cfg = pdev.config_space();
+        // Only use the place if the device has nothing there.
+        for i in 0..Self::LEN {
+            if cfg.try_read8(usize::from(Self::POS) + i)? != 0 {
+                return Ok(None);
+            }
+        }
+
+        // Find the last capability. Only accept a list of capabilities whose extent is known,
+        // so that none of them owns the place, and which the VFIO PCI core shows to userspace.
+        let mut pos = cfg.try_read8(bindings::PCI_CAPABILITY_LIST as usize)? & !3;
+        let mut link = None;
+        let mut caps = 0;
+        while pos != 0 {
+            caps += 1;
+            if pos < 0x40 || caps > Self::MAX_CAPS {
+                return Ok(None);
+            }
+            let len = match u32::from(cfg.try_read8(usize::from(pos))?) {
+                // PCI_CAP_EXP_ENDPOINT_SIZEOF_V2
+                bindings::PCI_CAP_ID_EXP => 0x3c,
+                // PCI_CAP_MSIX_SIZEOF
+                bindings::PCI_CAP_ID_MSIX => 12,
+                bindings::PCI_CAP_ID_VNDR => usize::from(cfg.try_read8(usize::from(pos) + 2)?),
+                _ => return Ok(None),
+            };
+            if usize::from(pos) + len > usize::from(Self::POS) {
+                return Ok(None);
+            }
+            link = Some(pos + 1);
+            pos = cfg.try_read8(usize::from(pos) + 1)? & !3;
+        }
+        let Some(link) = link else {
+            return Ok(None);
+        };
+
+        let mut data = [0; Self::LEN];
+        data[0] = bindings::PCI_CAP_ID_VNDR as u8;
+        data[2] = Self::LEN as u8;
+        data[3] = b'V';
+        data[4] = b'B';
+        data[5] = 1;
+        data[8..].copy_from_slice(
+            &u32::try_from(bar1_mib)
+                .map_err(|_| EOVERFLOW)?
+                .to_le_bytes(),
+        );
+        Ok(Some(Self { link, data }))
+    }
+}
+
 struct NovaVgpuOpenData<'a, 'res> {
     registration: &'a NovaVgpuRegData<'res>,
     instance: Option<VgpuInstance<'res>>,
+    bar1_cap: Option<Bar1SizeCap>,
 }
 
 impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
@@ -91,8 +173,9 @@ impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
         rd: &'a NovaVgpuRegData<'res>,
     ) -> Result<Self> {
         let mut state = rd.lock_instance();
-        let instance = match &rd.vgpu {
+        let (instance, bar1_cap) = match &rd.vgpu {
             Some(vgpu) => {
+                let mut bar1_cap = None;
                 // The firmware DBDF format has a 16-bit PCI segment field.
                 let segment = u16::try_from(rd.pdev.domain_nr()).map_err(|_| EOVERFLOW)?;
                 let dbdf = (u32::from(segment) << 16) | u32::from(rd.pdev.dev_id().into_raw());
@@ -118,17 +201,19 @@ impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
                                 | vfio::pci::EXCLUDE_READ
                                 | vfio::pci::EXCLUDE_WRITE,
                         )?;
+                        bar1_cap = Bar1SizeCap::new(rd.pdev, info.bar1_length)?;
                     }
                 }
                 state.active = true;
                 state.reset_error = None;
-                Some(instance)
+                (Some(instance), bar1_cap)
             }
-            None => None,
+            None => (None, None),
         };
         Ok(Self {
             registration: rd,
             instance,
+            bar1_cap,
         })
     }
 }
@@ -236,6 +321,12 @@ impl vfio::pci::Operations for NovaVgpuOps {
                         u64::from(bindings::PCI_SUBSYSTEM_ID),
                         &(instance.type_info().pci_subsys_id as u16).to_le_bytes(),
                     )?;
+                    // Append the capability to the list of the device. Both offsets are above
+                    // the subsystem ID, and the capability is above every other one.
+                    if let Some(cap) = &open_data.bar1_cap {
+                        overrides.apply(u64::from(cap.link), &[Bar1SizeCap::POS])?;
+                        overrides.apply(u64::from(Bar1SizeCap::POS), &cap.data)?;
+                    }
                     Ok(count)
                 });
             }
