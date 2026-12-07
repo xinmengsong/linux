@@ -6,7 +6,6 @@
 //! Nova VFs own an instance between the first VFIO open and last close. Other
 //! matching devices use ordinary PCI passthrough.
 
-use core::ops::Range;
 use kernel::{
     bindings,
     device::{
@@ -23,7 +22,6 @@ use kernel::{
     },
     uaccess::{
         UserSlice,
-        UserSliceReader,
         UserSliceWriter, //
     },
     vfio::{
@@ -59,7 +57,6 @@ struct InstanceState {
     active: bool,
     resetting: bool,
     reset_error: Option<Error>,
-    fb_bar_reg: u64,
 }
 
 #[pin_data]
@@ -107,9 +104,24 @@ impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
                 // to match the IDs of the host VF. The device ID is set here; the
                 // subsystem ID is replaced on every config space read, see read().
                 dev.set_device_id(info.pci_dev_id as u16);
+                // The guest sees the VF's physical framebuffer BAR. The vGPU implements only
+                // its first `bar1_length` MiB, so keep userspace away from the rest.
+                if let Some(fb_bar) = rd.fb_bar {
+                    let physical = rd.pdev.resource_len(fb_bar)?;
+                    let size = info.bar1_length.checked_mul(1 << 20).ok_or(EOVERFLOW)?;
+                    if size < physical {
+                        dev.exclude_range(
+                            fb_bar,
+                            size,
+                            physical - size,
+                            vfio::pci::EXCLUDE_MMAP
+                                | vfio::pci::EXCLUDE_READ
+                                | vfio::pci::EXCLUDE_WRITE,
+                        )?;
+                    }
+                }
                 state.active = true;
                 state.reset_error = None;
-                state.fb_bar_reg = 0;
                 Some(instance)
             }
             None => None,
@@ -118,40 +130,6 @@ impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
             registration: rd,
             instance,
         })
-    }
-
-    fn bar1_size(&self) -> Result<Option<u64>> {
-        let (Some(instance), Some(fb_bar)) = (&self.instance, self.registration.fb_bar) else {
-            return Ok(None);
-        };
-        let physical = self.registration.pdev.resource_len(fb_bar)?;
-        let size = instance
-            .type_info()
-            .bar1_length
-            .checked_mul(1 << 20)
-            .ok_or(EOVERFLOW)?;
-        if size != 0 && !size.is_power_of_two() {
-            return Err(EINVAL);
-        }
-        Ok(Some(size.min(physical)))
-    }
-
-    /// Returns the length to which a `len`-byte access at `position` has to be shortened to
-    /// stay within the vGPU's BAR1, or `None` if the access needs no limit.
-    fn bar1_limit(&self, len: usize, position: &Position<'_>) -> Result<Option<usize>> {
-        if len == 0 || Some(position.region_index()) != self.registration.fb_bar {
-            return Ok(None);
-        }
-        if let Some(size) = self.bar1_size()? {
-            let offset = position.region_offset();
-            if offset >= size {
-                return Err(EINVAL);
-            }
-            if size - offset < len as u64 {
-                return Ok(Some((size - offset) as usize));
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -197,39 +175,6 @@ impl ReadOverride {
     }
 }
 
-/// Copies the bytes of a pending region write that overlap `data` into `data`.
-///
-/// `reader` holds the data of a write at region offset `write_offset`; it is not advanced.
-/// `data_offset` locates `data` within the same region. Returns the range of `data` that was
-/// filled.
-fn peek_write(
-    reader: &UserSliceReader,
-    write_offset: u64,
-    data_offset: u64,
-    data: &mut [u8],
-) -> Result<Range<usize>> {
-    let write_end = write_offset
-        .checked_add(reader.len() as u64)
-        .ok_or(EOVERFLOW)?;
-    let data_end = data_offset
-        .checked_add(data.len() as u64)
-        .ok_or(EOVERFLOW)?;
-    let start = write_offset.max(data_offset);
-    let end = write_end.min(data_end);
-    if start >= end {
-        return Ok(0..0);
-    }
-
-    // These differences are bounded by `reader.len()` and `data.len()`.
-    let range = (start - data_offset) as usize..(end - data_offset) as usize;
-    // The VFIO core fetches the write from user space again, so the copy made here may differ
-    // from what it stores. Use it for the driver's own bookkeeping only.
-    let mut peek = reader.clone_reader();
-    peek.skip((start - write_offset) as usize)?;
-    peek.read_slice(&mut data[range.clone()])?;
-    Ok(range)
-}
-
 impl Drop for NovaVgpuOpenData<'_, '_> {
     fn drop(&mut self) {
         let mut state = self.registration.lock_instance();
@@ -257,18 +202,10 @@ impl vfio::pci::Operations for NovaVgpuOps {
     fn ioctl<'res>(
         dev: &vfio::pci::Device<Self, Ioctl>,
         rd: &NovaVgpuRegData<'res>,
-        open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
         cmd: u32,
         arg: usize,
     ) -> Result<isize> {
-        // The core checks ioeventfd bounds against the physical BAR and writes
-        // without calling write(), bypassing the vGPU's bar1_limit() check.
-        // Checking a copy here could race with the core's later copy from userspace.
-        // On rejection, QEMU falls back to its userspace eventfd handler, whose
-        // writes pass through write() and bar1_limit().
-        if cmd == vfio::DEVICE_IOEVENTFD && open_data.instance.is_some() {
-            return Err(ENOTTY);
-        }
         let result = dev.core_ioctl(cmd, arg)?;
         if cmd == vfio::DEVICE_RESET {
             if let Some(error) = rd.state.lock().reset_error {
@@ -280,28 +217,18 @@ impl vfio::pci::Operations for NovaVgpuOps {
 
     fn read<'res>(
         dev: &vfio::pci::Device<Self, Read>,
-        rd: &NovaVgpuRegData<'res>,
+        _rd: &NovaVgpuRegData<'res>,
         open_data: Pin<&Self::OpenData<'_, 'res>>,
         buf: UserSlice,
         position: &mut Position<'_>,
     ) -> Result<isize> {
-        let mut writer = buf.writer();
+        let writer = buf.writer();
         if let Some(instance) = &open_data.instance {
             if position.region_index() == vfio::pci::CONFIG_REGION_INDEX {
                 let offset = position.region_offset();
                 return position.with_temporary(|next| {
                     let count = dev.core_read(&writer, next)?;
-                    // The fields overridden below do not overlap and are in ascending config
-                    // space offset order.
                     let mut overrides = ReadOverride::new(writer, offset, count.try_into()?);
-                    if let (Some(size), Some(fb_bar)) = (open_data.bar1_size()?, rd.fb_bar) {
-                        let reg = rd.state.lock().fb_bar_reg & !size.wrapping_sub(1);
-                        // Byte 0 holds only the flag bits, which the core has filled in.
-                        overrides.apply(
-                            u64::from(bindings::PCI_BASE_ADDRESS_0) + 4 * u64::from(fb_bar) + 1,
-                            &reg.to_le_bytes()[1..],
-                        )?;
-                    }
                     // A VF has no device ID of its own, so the core keeps it in vconfig, where
                     // it is set once at open. The core reads the subsystem ID from the hardware,
                     // as a firmware update can change it there, so replace it on every read.
@@ -313,83 +240,44 @@ impl vfio::pci::Operations for NovaVgpuOps {
                 });
             }
         }
-        if let Some(limit) = open_data.bar1_limit(writer.len(), position)? {
-            writer.truncate(limit);
-        }
         dev.core_read(&writer, position)
     }
 
     fn write<'res>(
         dev: &vfio::pci::Device<Self, Write>,
-        rd: &NovaVgpuRegData<'res>,
-        open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
         buf: UserSlice,
         position: &mut Position<'_>,
     ) -> Result<isize> {
-        let mut reader = buf.reader();
-        if let Some(fb_bar) = rd.fb_bar {
-            if position.region_index() == vfio::pci::CONFIG_REGION_INDEX {
-                let mut written = [0; 8];
-                let range = peek_write(
-                    &reader,
-                    position.region_offset(),
-                    u64::from(bindings::PCI_BASE_ADDRESS_0) + 4 * u64::from(fb_bar),
-                    &mut written,
-                )?;
-                if !range.is_empty() {
-                    let mut state = rd.state.lock();
-                    let mut reg = state.fb_bar_reg.to_le_bytes();
-                    reg[range.clone()].copy_from_slice(&written[range]);
-                    state.fb_bar_reg = u64::from_le_bytes(reg);
-                }
-            }
-        }
-        if let Some(limit) = open_data.bar1_limit(reader.len(), position)? {
-            reader.truncate(limit);
-        }
-        dev.core_write(&reader, position)
+        dev.core_write(&buf.reader(), position)
     }
 
     fn mmap<'res>(
         dev: &vfio::pci::Device<Self, Mmap>,
-        rd: &NovaVgpuRegData<'res>,
-        open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
         mapping: &mut Mapping<'_>,
     ) -> Result {
-        if Some(mapping.region_index()) == rd.fb_bar {
-            if let Some(size) = open_data.bar1_size()? {
-                if mapping.region_end()? > size {
-                    return Err(EINVAL);
-                }
-            }
-        }
         dev.core_mmap(mapping)
     }
 
     fn get_region_info<'res>(
         dev: &vfio::pci::Device<Self, GetRegionInfo>,
-        rd: &NovaVgpuRegData<'res>,
-        open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
         info: &mut RegionInfo,
         caps: &mut vfio::InfoCap,
     ) -> Result {
-        dev.core_get_region_info(info, caps)?;
-        if Some(info.index()) == rd.fb_bar && info.size() != 0 {
-            if let Some(size) = open_data.bar1_size()? {
-                info.set_size(info.size().min(size));
-            }
-        }
-        Ok(())
+        dev.core_get_region_info(info, caps)
     }
 
+    // Keeps dma-buf export available; the VFIO PCI core applies the excluded range.
     fn dmabuf_len<'res>(
-        rd: &NovaVgpuRegData<'res>,
-        open_data: Pin<&Self::OpenData<'_, 'res>>,
-        region_index: u32,
+        _rd: &NovaVgpuRegData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _region_index: u32,
     ) -> Result<Option<u64>> {
-        if Some(region_index) == rd.fb_bar {
-            return open_data.bar1_size();
-        }
         Ok(None)
     }
 
