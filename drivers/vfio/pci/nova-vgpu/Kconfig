@@ -2,7 +2,7 @@
 config NOVA_VGPU_VFIO_PCI
 	tristate "VFIO support for the NVIDIA vGPU"
 	depends on NOVA_CORE && PCI_IOV && RUST
-	depends on VFIO_PCI_CORE=y
+	depends on RUST_VFIO_PCI_ABSTRACTIONS
 	help
 	  This option enables VFIO (Virtual Function I/O) support for
 	  NVIDIA virtual GPUs (vGPU). It allows the assignment of a virtual

@@ -459,7 +459,7 @@ pub enum ErsResult {
 }
 
 impl ErsResult {
-    #[cfg_attr(not(CONFIG_VFIO_PCI_CORE = "y"), expect(dead_code))]
+    #[cfg_attr(not(CONFIG_RUST_VFIO_PCI_ABSTRACTIONS), expect(dead_code))]
     #[inline]
     pub(crate) fn from_raw(result: bindings::pci_ers_result_t) -> Option<Self> {
         match result {

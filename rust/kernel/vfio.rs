@@ -5,16 +5,16 @@
 //! A [`Device`] wraps a C `struct vfio_device` together with the data its driver's callbacks
 //! use. Bus-specific devices, such as
 #![cfg_attr(
-    CONFIG_VFIO_PCI_CORE = "y",
+    CONFIG_RUST_VFIO_PCI_ABSTRACTIONS,
     doc = "[`vfio::pci::Device`](kernel::vfio::pci::Device),"
 )]
-#![cfg_attr(not(CONFIG_VFIO_PCI_CORE = "y"), doc = "`vfio::pci::Device`,")]
+#![cfg_attr(not(CONFIG_RUST_VFIO_PCI_ABSTRACTIONS), doc = "`vfio::pci::Device`,")]
 //! wrap their bus's C device structure in the same way.
 //!
 //! C header: [`include/linux/vfio.h`](srctree/include/linux/vfio.h)
 
 // The PCI abstraction is currently the only user of these helpers.
-#![cfg_attr(not(CONFIG_VFIO_PCI_CORE = "y"), expect(dead_code))]
+#![cfg_attr(not(CONFIG_RUST_VFIO_PCI_ABSTRACTIONS), expect(dead_code))]
 
 use crate::{
     bindings,
@@ -32,7 +32,7 @@ use core::{
     ptr::NonNull, //
 };
 
-#[cfg(CONFIG_VFIO_PCI_CORE = "y")]
+#[cfg(CONFIG_RUST_VFIO_PCI_ABSTRACTIONS)]
 pub mod pci;
 
 /// Reset the VFIO device.

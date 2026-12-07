@@ -7,6 +7,13 @@ config VFIO_PCI_CORE
 	select VFIO_VIRQFD
 	select IRQ_BYPASS_MANAGER
 
+config RUST_VFIO_PCI_ABSTRACTIONS
+	bool "Rust VFIO PCI abstractions"
+	depends on RUST_VFIO_ABSTRACTIONS && VFIO_PCI_CORE=y
+	help
+	  This enables the Rust abstractions for writing VFIO PCI variant
+	  drivers using the VFIO PCI core API.
+
 config VFIO_PCI_INTX
 	def_bool y if !S390
 	depends on VFIO_PCI_CORE

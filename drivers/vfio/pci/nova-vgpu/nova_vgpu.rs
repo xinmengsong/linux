@@ -102,6 +102,10 @@ impl<'a, 'res> NovaVgpuOpenData<'a, 'res> {
                 let vm_pid = kernel::current!().tgid().try_into()?;
                 let instance = vgpu.api.open(vgpu.gfid, dbdf, vm_pid)?;
                 let info = instance.type_info();
+                // The vGPU type defines the PCI device ID and subsystem ID that the guest
+                // sees, and the firmware reports them for the instance. They do not have
+                // to match the IDs of the host VF. The device ID is set here; the
+                // subsystem ID is replaced on every config space read, see read().
                 dev.set_device_id(info.pci_dev_id as u16);
                 state.active = true;
                 state.reset_error = None;
@@ -401,8 +405,9 @@ impl vfio::pci::Operations for NovaVgpuOps {
         // Request it first through nova-core, which owns the PF's firmware
         // interface, to quiesce the vGPU before its VF is reset.
         //
-        // Using PCI's prepare callback also covers host sysfs function
-        // resets, in addition to VFIO ioctl and config-space resets.
+        // While the VF is bound to this driver, PCI's prepare callback also
+        // covers host sysfs function resets, in addition to VFIO ioctl and
+        // config-space resets.
         // An error is recorded but cannot veto the PCI reset attempt.
         if state.active {
             if let Some(vgpu) = &rd.vgpu {
