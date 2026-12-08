@@ -47,9 +47,10 @@ pub const DEVICE_IOEVENTFD: u32 = bindings::VFIO_DEVICE_IOEVENTFD;
 /// They cannot be refcounted or shared across threads.
 pub trait DeviceContext: private::Sealed {}
 
-/// A callback context in which VFIO keeps the device open.
+/// A context in which the open data exists: a callback during which VFIO keeps the device
+/// open, or the part of the first open that follows the creation of the open data.
 ///
-/// Registration data and open data are available throughout such a callback.
+/// Registration data and open data are available throughout such a borrow.
 pub trait IoContext: DeviceContext {}
 
 /// An ordinary device reference, without callback-specific operations.
@@ -73,6 +74,12 @@ pub struct Mmap;
 /// The device is borrowed for a VFIO region-info callback on the current thread.
 pub struct GetRegionInfo;
 
+/// The device is borrowed by the bus-specific layer to read the callback data, while VFIO
+/// keeps the device open or after the first open has created the open data.
+///
+/// Drivers do not get a reference in this context.
+struct DataQuery;
+
 mod private {
     pub trait Sealed {}
 
@@ -83,6 +90,7 @@ mod private {
     impl Sealed for super::Ioctl {}
     impl Sealed for super::Read {}
     impl Sealed for super::GetRegionInfo {}
+    impl Sealed for super::DataQuery {}
 }
 
 impl DeviceContext for Normal {}
@@ -92,12 +100,14 @@ impl DeviceContext for Mmap {}
 impl DeviceContext for Ioctl {}
 impl DeviceContext for Read {}
 impl DeviceContext for GetRegionInfo {}
+impl DeviceContext for DataQuery {}
 
 impl IoContext for Write {}
 impl IoContext for Mmap {}
 impl IoContext for Ioctl {}
 impl IoContext for Read {}
 impl IoContext for GetRegionInfo {}
+impl IoContext for DataQuery {}
 
 /// The data the driver of a [`Device`] shares with its callbacks.
 ///
@@ -298,10 +308,11 @@ impl<Raw, T: Operations, Ctx: IoContext> DeviceBase<Raw, T, Ctx> {
         &T::RegistrationData<'static>,
         Pin<&T::OpenData<'static, 'static>>,
     ) {
-        // SAFETY: By the type invariants, an `IoContext` reference only exists during an I/O
-        // callback on an open, registered device. VFIO excludes the last close and
-        // unregistration for its duration, so by the type invariants of `CallbackData` both
-        // slots hold valid data that nothing changes, and the open data is pinned.
+        // SAFETY: By the type invariants, an `IoContext` reference only exists on a registered
+        // device whose open data exists: during an I/O callback, or in the first open after
+        // the open data was created. VFIO excludes the last close and unregistration for its
+        // duration, so by the type invariants of `CallbackData` both slots hold valid data
+        // that nothing changes, and the open data is pinned.
         let reg_data = unsafe { *self.data.reg_data.get() }
             .expect("VFIO registration data is expected to be published.");
         // SAFETY: By the same reasoning above, nothing changes the open data slot.
