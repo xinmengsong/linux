@@ -762,6 +762,8 @@ pub struct Registration<'a, T: Operations> {
 impl<T: Operations> Device<T> {
     const OPS: bindings::vfio_device_ops = build_ops!(T);
 
+    // The callbacks that are not set here stay unset, also those that C adds later.
+    #[allow(clippy::needless_update)]
     const PCI_OPS: bindings::vfio_pci_device_ops = bindings::vfio_pci_device_ops {
         #[cfg(CONFIG_VFIO_PCI_DMABUF)]
         get_dmabuf_phys: if T::HAS_DMABUF_LEN {
@@ -769,8 +771,7 @@ impl<T: Operations> Device<T> {
         } else {
             None
         },
-        #[cfg(not(CONFIG_VFIO_PCI_DMABUF))]
-        get_dmabuf_phys: None,
+        ..pin_init::zeroed()
     };
 }
 
