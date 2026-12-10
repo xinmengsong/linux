@@ -10,6 +10,7 @@
 //! C header: [`include/linux/vfio_pci_core.h`](srctree/include/linux/vfio_pci_core.h)
 
 use super::{
+    DataQuery,
     DeviceBase,
     InfoCap, //
 };
@@ -34,6 +35,7 @@ use crate::{
         from_result,
         to_result, //
     },
+    io::ResourceSize,
     mm::virt::VmaNew,
     pci,
     prelude::*,
@@ -226,14 +228,35 @@ pub trait Operations: super::Operations {
 
     /// Returns a limit on the length of a region that may be exported as a DMA buffer.
     ///
-    /// `None` selects the length of the PCI resource, which also caps a returned limit. A
-    /// device without this callback does not support DMA buffer export.
+    /// `None` selects the size of the BAR as userspace sees it, see [`Self::bar_len`], which
+    /// also caps a returned limit. A device without this callback does not support DMA buffer
+    /// export.
     #[optional]
     fn dmabuf_len<'res>(
         _reg_data: &Self::RegistrationData<'res>,
         _open_data: Pin<&Self::OpenData<'_, 'res>>,
         _region_index: u32,
     ) -> Result<Option<u64>>;
+
+    /// Returns the size of the standard BAR `bar` presented to userspace, or `None` to use
+    /// the PCI resource size.
+    ///
+    /// The VFIO PCI core uses this size for region info and BAR sizing in configuration
+    /// space. This size also limits reads, writes, mmap, ioeventfd and DMA buffer export.
+    ///
+    /// A returned size must be zero (unimplemented) or a power of two. The size is capped
+    /// at the PCI resource size. The driver must keep the MSI-X table and pending bit array
+    /// within their respective BARs. A shortened BAR cannot be mapped unless its size is
+    /// page aligned.
+    ///
+    /// The first call follows [`Self::open_device`] in the first open. The size must not
+    /// change while the device is open, and calls can run concurrently.
+    #[optional]
+    fn bar_len<'res>(
+        _reg_data: &Self::RegistrationData<'res>,
+        _open_data: Pin<&Self::OpenData<'_, 'res>>,
+        _bar: pci::StandardBarIndex,
+    ) -> Option<ResourceSize>;
 }
 
 /// A VFIO PCI file position, encoding a region index and an offset within that region.
@@ -368,6 +391,37 @@ impl<T: Operations, Ctx: IoContext> Device<T, Ctx> {
         // parametrically.
         let (reg_data, open_data) = unsafe { self.callback_data() };
         f(reg_data, open_data)
+    }
+
+    /// Returns the PCI device that this VFIO device was registered for.
+    #[inline]
+    fn pci_device(&self) -> &pci::Device {
+        // SAFETY: By the type invariants, an `IoContext` reference only exists while the device
+        // is registered. Unregistration drains the VFIO callbacks before the unbind of the PCI
+        // device completes, so the parent device of the VFIO device stays alive for the
+        // lifetime of the borrow.
+        let dev = unsafe { device::Device::from_raw((*self.as_raw_vfio()).dev) };
+
+        // SAFETY: By the type invariants, the VFIO device was allocated for a PCI device, so
+        // its parent device is embedded in a `struct pci_dev`.
+        unsafe { device::AsBusDevice::from_device(dev) }
+    }
+
+    /// Returns the size of the standard BAR `bar` as userspace sees it: the size from
+    /// [`Operations::bar_len`] capped at the PCI resource size, or else the resource size.
+    fn presented_bar_len(&self, bar: pci::StandardBarIndex) -> ResourceSize {
+        // A standard BAR index is always a valid PCI resource index. Fall back to 0
+        // (unimplemented) rather than panicking.
+        let physical =
+            ResourceSize::from_raw(self.pci_device().resource_len(bar.into_u32()).unwrap_or(0));
+        if !T::HAS_BAR_LEN {
+            return physical;
+        }
+        match self.callback_data_with(|rd, od| T::bar_len(rd, od, bar)) {
+            // DMA buffer export with a driver limit bypasses the cap in vfio_pci_bar_len().
+            Some(len) => len.min(physical),
+            None => physical,
+        }
     }
 }
 
@@ -662,6 +716,7 @@ unsafe extern "C" fn get_dmabuf_phys_cb<T: Operations>(
             };
             return to_result(ret).map(|()| 0);
         };
+        let bar = pci::StandardBarIndex::new(region_index)?;
         // SAFETY: `vdev` is a live `vfio_pci_core_device`.
         let pdev = unsafe { (*vdev).pdev };
         // SAFETY: `pdev` is the device bound to this driver, and the PCI core validated
@@ -674,9 +729,8 @@ unsafe extern "C" fn get_dmabuf_phys_cb<T: Operations>(
         unsafe { provider.write(p2pdma) };
         // SAFETY: By the same reasoning above, `pdev` and its BAR `region_index` are valid.
         let start = unsafe { bindings::pci_resource_start(pdev, region_index as c_int) };
-        // SAFETY: By the same reasoning above, `pdev` and its BAR `region_index` are valid.
-        let bar_len = unsafe { bindings::pci_resource_len(pdev, region_index as c_int) };
-        let len = len.min(bar_len);
+        let bar_len = dev.presented_bar_len(bar);
+        let len = len.min(bar_len.into_raw());
         // SAFETY: `phys_vec` and `dma_ranges` hold `nr_ranges` entries, as passed by the PCI
         // core, and `len` is within the BAR.
         let ret = unsafe {
@@ -684,6 +738,29 @@ unsafe extern "C" fn get_dmabuf_phys_cb<T: Operations>(
         };
         to_result(ret).map(|()| 0)
     })
+}
+
+/// # Safety
+///
+/// `vdev` must belong to a registered `Device<T>` whose open data exists until return.
+/// The VFIO PCI core calls this from `vfio_pci_core_finish_enable()` after `T::open_device()`
+/// in the first open, and when handling the BARs of an open device.
+unsafe extern "C" fn get_bar_len_cb<T: Operations>(
+    vdev: *mut bindings::vfio_pci_core_device,
+    bar: c_int,
+) -> bindings::resource_size_t {
+    // The VFIO PCI core only asks about standard BARs. Treat an unexpected index as an
+    // unimplemented BAR.
+    let Ok(bar) = u32::try_from(bar) else {
+        return 0;
+    };
+    let Ok(bar) = pci::StandardBarIndex::new(bar) else {
+        return 0;
+    };
+    // SAFETY: `vdev` begins with the `vfio_device` of a live `Device<T>`, and by the safety
+    // requirements the open data exists for the duration of this borrow.
+    let dev = unsafe { Device::<T, DataQuery>::from_raw_vfio(vdev.cast()) };
+    dev.presented_bar_len(bar).into_raw()
 }
 
 /// Build the `vfio_device_ops` vtable for a variant driver `T`.
@@ -763,6 +840,11 @@ impl<T: Operations> Device<T> {
         #[cfg(CONFIG_VFIO_PCI_DMABUF)]
         get_dmabuf_phys: if T::HAS_DMABUF_LEN {
             Some(get_dmabuf_phys_cb::<T>)
+        } else {
+            None
+        },
+        get_bar_len: if T::HAS_BAR_LEN {
+            Some(get_bar_len_cb::<T>)
         } else {
             None
         },
