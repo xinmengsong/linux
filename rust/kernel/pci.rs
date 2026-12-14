@@ -59,7 +59,8 @@ pub use self::io::{
     ConfigSpaceSize,
     DevresBar,
     Extended,
-    Normal, //
+    Normal,
+    StandardBarIndex, //
 };
 pub use self::iov::{
     SriovDisable,

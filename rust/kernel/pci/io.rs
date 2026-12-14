@@ -158,6 +158,35 @@ impl<'a, T: ?Sized + KnownSize> IoBase<'a> for ConfigSpace<'a, T> {
     }
 }
 
+/// The index of one of the standard BARs of a PCI device.
+///
+/// # Invariants
+///
+/// The index is less than `PCI_STD_NUM_BARS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandardBarIndex(u32);
+
+impl StandardBarIndex {
+    /// Creates a standard BAR index.
+    ///
+    /// Returns [`EINVAL`] if `index` is at least `PCI_STD_NUM_BARS`.
+    #[inline]
+    pub const fn new(index: u32) -> Result<Self> {
+        if index >= bindings::PCI_STD_NUM_BARS {
+            return Err(EINVAL);
+        }
+
+        // INVARIANT: `index` was checked above.
+        Ok(Self(index))
+    }
+
+    /// Returns the index as an integer.
+    #[inline]
+    pub const fn into_u32(self) -> u32 {
+        self.0
+    }
+}
+
 /// A PCI BAR to perform I/O-Operations on.
 ///
 /// I/O backend assumes that the device is little-endian and will automatically
