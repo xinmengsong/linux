@@ -29375,6 +29375,7 @@ F:	include/linux/vfio_pci_core.h
 F:	include/uapi/linux/vfio.h
 F:	rust/helpers/vfio.c
 F:	rust/kernel/vfio.rs
+F:	rust/kernel/vfio/
 F:	tools/testing/selftests/vfio/
 
 VFIO FSL-MC DRIVER
